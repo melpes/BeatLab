@@ -18,7 +18,8 @@ GAMES = {
     "mobile": ("모바일 리겜", "모바일 리듬게임"),
     "other": ("기타 리겜", "기타 리듬게임"),
 }
-DEFAULT_LABELS = ("SDVX", "maimai", "CHUNITHM", "IIDX", "PUMP", "DJMAX", "기타 리겜")
+OLD_DEFAULT = ("SDVX", "maimai", "CHUNITHM", "IIDX", "PUMP", "DJMAX", "기타 리겜")
+DEFAULT_LABELS = OLD_DEFAULT[:-1] + ("EZ2ON", "Arcaea", "프로세카", "유비트", "태고의 달인", "기타 리겜")
 PANEL = "🎮 플레이하는 리듬게임"
 panel_lock = asyncio.Lock()
 role_lock = asyncio.Lock()
@@ -34,7 +35,7 @@ def matches(role, key):
 
 def safe_role(guild, role, key):
     # Never turn a game button into an invitation to a restricted channel.
-    return (role is not None and (key in ("custom", "v2") or matches(role, key)) and not role.managed
+    return (role is not None and (key in ("custom", "v2", "v3") or matches(role, key)) and not role.managed
             and not role.is_default() and not role.permissions.value
             and guild.me.guild_permissions.manage_roles and role < guild.me.top_role
             and not any(ch.overwrites_for(role).pair()[0].value for ch in guild.channels))
@@ -58,68 +59,19 @@ class GameButton(discord.ui.DynamicItem[discord.ui.Button],
         return cls(match["key"], int(match["rid"]), item.label)
 
     async def callback(self, interaction):
-        await show_personal(interaction, self.key, self.rid)
-
-
-def personal_view(items, member, panel_id):
-    view = discord.ui.View(timeout=600)
-    owned = {role.id for role in member.roles}
-    for label, rid in items:
-        active = rid in owned
-        button = discord.ui.Button(label=label, emoji="✅" if active else None,
-            style=discord.ButtonStyle.success if active else discord.ButtonStyle.secondary)
-        async def choose(it, selected=rid):
-            if it.user.id != member.id:
-                return await it.response.send_message("본인의 선택판을 열어주세요.", ephemeral=True)
-            await it.response.defer()
-            try:
-                async with role_lock:
-                    current = await it.channel.fetch_message(panel_id)
-                    if current.author.id != client.user.id or panel_buttons(current) != items:
-                        return await it.edit_original_response(content="목록이 바뀌었어요. 공용 선택판을 다시 열어주세요.", view=None)
-                    result = await toggle(it, "v2", selected)
-                    updated = await it.guild.fetch_member(it.user.id)
-                    await it.edit_original_response(content=personal_text(result),
-                        view=personal_view(items, updated, panel_id),
-                        allowed_mentions=discord.AllowedMentions.none())
-            except discord.HTTPException:
-                await it.followup.send("역할 상태를 확인하지 못했어요. 공용 선택판에서 다시 확인해주세요.", ephemeral=True)
-        button.callback = choose
-        view.add_item(button)
-    return view
-
-
-def personal_text(result):
-    return result + "\n🟢 체크된 게임은 보유 중입니다. 버튼으로 추가하거나 해제하세요. (10분간 사용)"
-
-
-async def show_personal(it, key=None, rid=None):
-    await it.response.defer(ephemeral=True, thinking=True)
-    if not own_guild(it.guild) or it.message.author.id != client.user.id:
-        return await it.edit_original_response(content="이 서버의 역할 선택판을 이용해주세요.")
-    try:
-        async with role_lock:
-            items = panel_buttons(it.message)
-            result = await toggle(it, key, rid) if rid is not None else "🎮 내 게임 역할"
-            member = await it.guild.fetch_member(it.user.id)
-            await it.edit_original_response(content=personal_text(result),
-                view=personal_view(items, member, it.message.id),
-                allowed_mentions=discord.AllowedMentions.none())
-    except discord.HTTPException:
-        await it.edit_original_response(content="역할 상태를 확인하지 못했어요. 봇 권한과 역할 순서를 확인해주세요.")
-
-
-class InspectButton(discord.ui.DynamicItem[discord.ui.Button], template=r"beatlab:inspect"):
-    def __init__(self):
-        super().__init__(discord.ui.Button(label="내 역할 보기", style=discord.ButtonStyle.primary,
-                                          custom_id="beatlab:inspect"))
-
-    @classmethod
-    async def from_custom_id(cls, interaction, item, match):
-        return cls()
-
-    async def callback(self, interaction):
-        await show_personal(interaction)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            async with role_lock:
+                result = await toggle(interaction, self.key, self.rid)
+        except discord.HTTPException:
+            result = "역할 변경 실패. 봇 권한과 역할 순서를 확인해주세요."
+        await interaction.edit_original_response(
+            content=result, allowed_mentions=discord.AllowedMentions.none())
+        await asyncio.sleep(3 if result.startswith(("✅", "➖")) else 8)
+        try:
+            await interaction.delete_original_response()
+        except discord.HTTPException:
+            pass
 
 
 async def toggle(interaction, key, rid):
@@ -219,9 +171,7 @@ async def publish_panel(ch, command="/역할설정", value="", expected=None):
         if role.id in used:
             return "같은 역할을 가리키는 버튼이 중복되어 선택판을 유지했습니다."
         used.add(role.id)
-        view.add_item(GameButton("v2", role.id, label))
-    if 0 < len(view.children) < 25:
-        view.add_item(InspectButton())
+        view.add_item(GameButton("v3", role.id, label))
     if old:
         await old.edit(embed=embed, view=view)
     elif view.children:
@@ -232,7 +182,7 @@ async def publish_panel(ch, command="/역할설정", value="", expected=None):
 
 class BeatClient(discord.Client):
     async def setup_hook(self):
-        self.add_dynamic_items(GameButton, InspectButton)
+        self.add_dynamic_items(GameButton)
 
 
 client = BeatClient(intents=intents, max_messages=None)
@@ -349,7 +299,7 @@ class GameEditor(discord.ui.Modal, title="게임 버튼 편집"):
 
 @tree.command(name="역할목록", description="현재 게임 목록을 편집창에서 수정합니다. 한 줄에 한 게임씩 입력하세요.")
 @discord.app_commands.default_permissions(manage_roles=True, manage_guild=True)
-@discord.app_commands.describe(기본값="켜면 기본 7개를 채워 엽니다. 제출 전에는 변경되지 않습니다.")
+@discord.app_commands.describe(기본값="켜면 기본 12개를 채워 엽니다. 제출 전에는 변경되지 않습니다.")
 async def games(it: discord.Interaction, 기본값: bool = False):
     ch = it.channel
     perms = it.user.guild_permissions
@@ -370,7 +320,7 @@ async def games(it: discord.Interaction, 기본값: bool = False):
 
 
 async def restore_legacy(guild):
-    # Only repair the old, single-SDVX panel. New edits always use v2 IDs.
+    # Upgrade legacy panels only. Never reset a list edited with the new UI.
     targets = [ch for ch in guild.text_channels
                if "".join(c for c in ch.name.lower() if c.isalnum()) in
                ("역할선택", "역할", "roles", "roleselect", "역할선택채널")]
@@ -386,13 +336,24 @@ async def restore_legacy(guild):
         if not old:
             return
         items = panel_buttons(old)
-        if len(items) != 1 or normalize(items[0][0]) not in ("sdvx", "soundvoltex", "사볼"):
+        ids = [getattr(b, "custom_id", "") or "" for row in old.components for b in row.children]
+        if not any(cid.startswith(("beatlab:game:v2:", "beatlab:game:custom:")) for cid in ids):
             return
-        if old.components[0].children[0].custom_id != f"beatlab:game:custom:{items[0][1]}":
-            return
-        error = await publish_panel(ch, "/역할목록", ",".join(DEFAULT_LABELS),
-                                    expected=(old.id, items))
-        print(error or "SDVX 단일 선택판 복구 완료 (7개)")
+        labels = tuple(label for label, _ in items)
+        if labels == OLD_DEFAULT or (len(labels)==1 and normalize(labels[0]) in ("sdvx","soundvoltex","사볼")):
+            error = await publish_panel(ch, "/역할목록", ",".join(DEFAULT_LABELS),
+                                        expected=(old.id, items))
+            if not error:
+                print("게임 선택판 복구 완료 (12개)")
+                return
+            print(error)
+        # Retain any custom list and its role IDs while dropping the private-panel launcher.
+        if "beatlab:inspect" in ids:
+            view = discord.ui.View(timeout=None)
+            for label, rid in items:
+                view.add_item(GameButton("v3", rid, label))
+            await old.edit(view=view)
+            print("기존 게임 버튼 유지, 개인 선택판 버튼 제거 완료")
 
 
 def settings():
