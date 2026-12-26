@@ -18,6 +18,7 @@ GAMES = {
     "mobile": ("모바일 리겜", "모바일 리듬게임"),
     "other": ("기타 리겜", "기타 리듬게임"),
 }
+DEFAULT_LABELS = ("SDVX", "maimai", "CHUNITHM", "IIDX", "PUMP", "DJMAX", "기타 리겜")
 PANEL = "🎮 플레이하는 리듬게임"
 panel_lock = asyncio.Lock()
 role_lock = asyncio.Lock()
@@ -33,7 +34,7 @@ def matches(role, key):
 
 def safe_role(guild, role, key):
     # Never turn a game button into an invitation to a restricted channel.
-    return (role is not None and (key == "custom" or matches(role, key)) and not role.managed
+    return (role is not None and (key in ("custom", "v2") or matches(role, key)) and not role.managed
             and not role.is_default() and not role.permissions.value
             and guild.me.guild_permissions.manage_roles and role < guild.me.top_role
             and not any(ch.overwrites_for(role).pair()[0].value for ch in guild.channels))
@@ -57,14 +58,68 @@ class GameButton(discord.ui.DynamicItem[discord.ui.Button],
         return cls(match["key"], int(match["rid"]), item.label)
 
     async def callback(self, interaction):
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        try:
-            async with role_lock:
-                result = await toggle(interaction, self.key, self.rid)
-        except discord.HTTPException:
-            result = "변경하지 못했어요. 운영진에게 봇의 역할 관리 권한과 순서 확인을 요청해주세요."
-        await interaction.followup.send(result, ephemeral=True,
-                                        allowed_mentions=discord.AllowedMentions.none())
+        await show_personal(interaction, self.key, self.rid)
+
+
+def personal_view(items, member, panel_id):
+    view = discord.ui.View(timeout=600)
+    owned = {role.id for role in member.roles}
+    for label, rid in items:
+        active = rid in owned
+        button = discord.ui.Button(label=label, emoji="✅" if active else None,
+            style=discord.ButtonStyle.success if active else discord.ButtonStyle.secondary)
+        async def choose(it, selected=rid):
+            if it.user.id != member.id:
+                return await it.response.send_message("본인의 선택판을 열어주세요.", ephemeral=True)
+            await it.response.defer()
+            try:
+                async with role_lock:
+                    current = await it.channel.fetch_message(panel_id)
+                    if current.author.id != client.user.id or panel_buttons(current) != items:
+                        return await it.edit_original_response(content="목록이 바뀌었어요. 공용 선택판을 다시 열어주세요.", view=None)
+                    result = await toggle(it, "v2", selected)
+                    updated = await it.guild.fetch_member(it.user.id)
+                    await it.edit_original_response(content=personal_text(result),
+                        view=personal_view(items, updated, panel_id),
+                        allowed_mentions=discord.AllowedMentions.none())
+            except discord.HTTPException:
+                await it.followup.send("역할 상태를 확인하지 못했어요. 공용 선택판에서 다시 확인해주세요.", ephemeral=True)
+        button.callback = choose
+        view.add_item(button)
+    return view
+
+
+def personal_text(result):
+    return result + "\n🟢 체크된 게임은 보유 중입니다. 버튼으로 추가하거나 해제하세요. (10분간 사용)"
+
+
+async def show_personal(it, key=None, rid=None):
+    await it.response.defer(ephemeral=True, thinking=True)
+    if not own_guild(it.guild) or it.message.author.id != client.user.id:
+        return await it.edit_original_response(content="이 서버의 역할 선택판을 이용해주세요.")
+    try:
+        async with role_lock:
+            items = panel_buttons(it.message)
+            result = await toggle(it, key, rid) if rid is not None else "🎮 내 게임 역할"
+            member = await it.guild.fetch_member(it.user.id)
+            await it.edit_original_response(content=personal_text(result),
+                view=personal_view(items, member, it.message.id),
+                allowed_mentions=discord.AllowedMentions.none())
+    except discord.HTTPException:
+        await it.edit_original_response(content="역할 상태를 확인하지 못했어요. 봇 권한과 역할 순서를 확인해주세요.")
+
+
+class InspectButton(discord.ui.DynamicItem[discord.ui.Button], template=r"beatlab:inspect"):
+    def __init__(self):
+        super().__init__(discord.ui.Button(label="내 역할 보기", style=discord.ButtonStyle.primary,
+                                          custom_id="beatlab:inspect"))
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls()
+
+    async def callback(self, interaction):
+        await show_personal(interaction)
 
 
 async def toggle(interaction, key, rid):
@@ -88,13 +143,17 @@ def panel_buttons(message):
             if (getattr(b, "custom_id", "") or "").startswith("beatlab:game:")]
 
 
-async def publish_panel(ch, command="/역할설정", value=""):
-    guild = ch.guild
-    old = None
+async def find_panel(ch):
     async for msg in ch.history(limit=None):
         if msg.author.id == client.user.id and msg.embeds and panel_buttons(msg):
-            old = msg
-            break
+            return msg
+
+
+async def publish_panel(ch, command="/역할설정", value="", expected=None):
+    guild = ch.guild
+    old = await find_panel(ch)
+    if expected is not None and (not old or expected != (old.id, panel_buttons(old))):
+        return "편집 중 목록이 바뀌었어요. /역할목록 을 다시 열어주세요."
     if old is None and command != "/역할설정":
         return "먼저 /역할설정 으로 선택판을 만들어주세요."
     if old:
@@ -120,15 +179,15 @@ async def publish_panel(ch, command="/역할설정", value=""):
 
     previous = {normalize(label): rid for label, rid in panel_buttons(old)} if old else {}
     if command == "/역할목록":
-        labels = [s.strip() for s in value.split(",")]
+        labels = [s.strip() for s in value.replace("\n", ",").split(",") if s.strip()]
         if (not 1 <= len(labels) <= 25 or any(not label or len(label)>35 or
                 "\n" in label or "<@" in label for label in labels)
                 or len(set(map(normalize, labels))) != len(labels)):
-            return "게임 이름을 중복 없이 쉼표로 구분해주세요. 최대 25개, 이름당 35자입니다."
+            return "게임 이름을 중복 없이 한 줄에 하나씩 입력해주세요. 최대 25개, 이름당 35자입니다."
     elif old:
         labels = [label for label, _ in panel_buttons(old)]
     else:
-        labels = [names[0] for names in GAMES.values()]
+        labels = list(DEFAULT_LABELS)
 
     plan = []
     skipped = []
@@ -160,7 +219,9 @@ async def publish_panel(ch, command="/역할설정", value=""):
         if role.id in used:
             return "같은 역할을 가리키는 버튼이 중복되어 선택판을 유지했습니다."
         used.add(role.id)
-        view.add_item(GameButton("custom", role.id, label))
+        view.add_item(GameButton("v2", role.id, label))
+    if 0 < len(view.children) < 25:
+        view.add_item(InspectButton())
     if old:
         await old.edit(embed=embed, view=view)
     elif view.children:
@@ -171,7 +232,7 @@ async def publish_panel(ch, command="/역할설정", value=""):
 
 class BeatClient(discord.Client):
     async def setup_hook(self):
-        self.add_dynamic_items(GameButton)
+        self.add_dynamic_items(GameButton, InspectButton)
 
 
 client = BeatClient(intents=intents, max_messages=None)
@@ -207,7 +268,7 @@ def missing_permissions(ch):
     return [label for allowed, label in checks if not allowed]
 
 
-async def execute(it, command, value="", channel=None):
+async def execute(it, command, value="", channel=None, expected=None):
     await it.response.defer(ephemeral=True, thinking=True)
     ch = channel or it.channel
     permissions = it.user.guild_permissions
@@ -221,7 +282,7 @@ async def execute(it, command, value="", channel=None):
         result = f"{ch.mention}에서 봇에 필요한 권한 — " + ", ".join(missing)
     else:
         async with panel_lock:
-            result = await publish_panel(ch, command, value.strip())
+            result = await publish_panel(ch, command, value.strip(), expected=expected)
         result = result or f"✅ {ch.mention} 역할 선택판에 반영했어요."
     await it.edit_original_response(content=result, allowed_mentions=discord.AllowedMentions.none())
 
@@ -268,25 +329,70 @@ async def footer(it: discord.Interaction, 안내: str):
     await execute(it, "/역할하단", 안내)
 
 
-@tree.command(name="역할목록", description="전체 게임 버튼을 입력 순서대로 교체합니다. 제외한 서버 역할은 유지합니다.")
+class GameEditor(discord.ui.Modal, title="게임 버튼 편집"):
+    def __init__(self, panel, defaults=False):
+        super().__init__(timeout=600)
+        self.snapshot = (panel.id, panel_buttons(panel))
+        names = DEFAULT_LABELS if defaults else [label for label, _ in self.snapshot[1]]
+        self.entries = discord.ui.TextInput(
+            label="한 줄에 한 게임 · 최대 25개 (쉼표도 가능)",
+            style=discord.TextStyle.paragraph, max_length=1500,
+            default="\n".join(names))
+        self.add_item(self.entries)
+
+    async def on_submit(self, interaction):
+        await execute(interaction, "/역할목록", self.entries.value, expected=self.snapshot)
+
+    async def on_error(self, interaction, error):
+        await command_error(interaction, error)
+
+
+@tree.command(name="역할목록", description="현재 게임 목록을 편집창에서 수정합니다. 한 줄에 한 게임씩 입력하세요.")
 @discord.app_commands.default_permissions(manage_roles=True, manage_guild=True)
-@discord.app_commands.describe(게임="쉼표로 전체 목록 입력 (최대 25개). 예시 SDVX, maimai, EZ2ON")
-async def games(it: discord.Interaction, 게임: str):
-    await execute(it, "/역할목록", 게임)
+@discord.app_commands.describe(기본값="켜면 기본 7개를 채워 엽니다. 제출 전에는 변경되지 않습니다.")
+async def games(it: discord.Interaction, 기본값: bool = False):
+    ch = it.channel
+    perms = it.user.guild_permissions
+    if not (own_guild(it.guild) and perms.manage_guild and perms.manage_roles):
+        return await it.response.send_message("서버 관리와 역할 관리 권한이 필요합니다.", ephemeral=True)
+    if not isinstance(ch, discord.TextChannel):
+        return await it.response.send_message("선택판이 있는 텍스트 채널에서 실행해주세요.", ephemeral=True)
+    missing = missing_permissions(ch)
+    if missing:
+        return await it.response.send_message("봇 권한 확인 — " + ", ".join(missing), ephemeral=True)
+    try:
+        old = await asyncio.wait_for(find_panel(ch), timeout=1.85)
+    except asyncio.TimeoutError:
+        return await it.response.send_message("선택판 조회가 지연됐어요. 잠시 후 다시 시도해주세요.", ephemeral=True)
+    if not old:
+        return await it.response.send_message("먼저 이 채널에서 /역할설정 을 실행해주세요.", ephemeral=True)
+    await it.response.send_modal(GameEditor(old, 기본값))
 
 
-@games.autocomplete("게임")
-async def suggest(it: discord.Interaction, current: str):
-    parts = [s.strip() for s in current.split(",")]
-    names = [v[0] for v in GAMES.values()] + ["SDVX", "EZ2ON", "Arcaea", "프로세카", "유비트", "태고의 달인"]
-    results = []
-    for name in names:
-        if normalize(parts[-1]) not in normalize(name) or name in parts[:-1]:
-            continue
-        value = ", ".join(parts[:-1]+[name])
-        if len(value) <= 100:
-            results.append(discord.app_commands.Choice(name=value, value=value))
-    return results
+async def restore_legacy(guild):
+    # Only repair the old, single-SDVX panel. New edits always use v2 IDs.
+    targets = [ch for ch in guild.text_channels
+               if "".join(c for c in ch.name.lower() if c.isalnum()) in
+               ("역할선택", "역할", "roles", "roleselect", "역할선택채널")]
+    if len(targets) != 1:
+        print("선택판 자동 복구 생략 — 역할 채널 식별 불가. /역할목록 기본값:True 사용")
+        return
+    ch = targets[0]
+    if missing_permissions(ch):
+        print("선택판 복구 권한 부족", missing_permissions(ch))
+        return
+    async with panel_lock:
+        old = await find_panel(ch)
+        if not old:
+            return
+        items = panel_buttons(old)
+        if len(items) != 1 or normalize(items[0][0]) not in ("sdvx", "soundvoltex", "사볼"):
+            return
+        if old.components[0].children[0].custom_id != f"beatlab:game:custom:{items[0][1]}":
+            return
+        error = await publish_panel(ch, "/역할목록", ",".join(DEFAULT_LABELS),
+                                    expected=(old.id, items))
+        print(error or "SDVX 단일 선택판 복구 완료 (7개)")
 
 
 def settings():
@@ -338,6 +444,10 @@ async def on_ready():
         await client.close()
         return
     await register_commands(src.guild)
+    try:
+        await restore_legacy(src.guild)
+    except discord.HTTPException as exc:
+        print("기존 선택판 복구 실패", exc.status, exc.code)
     print(f"연결 완료 — {src.guild.name} / #{src.name} → #{dst.name} | 새 게시글 대기 중 (종료 Ctrl+C)")
 
 @client.event
