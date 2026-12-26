@@ -34,7 +34,7 @@ def matches(role, key):
 
 def safe_role(guild, role, key):
     # Never turn a game button into an invitation to a restricted channel.
-    return (role is not None and matches(role, key) and not role.managed
+    return (role is not None and (key == "custom" or matches(role, key)) and not role.managed
             and not role.is_default() and not role.permissions.value
             and guild.me.guild_permissions.manage_roles and role < guild.me.top_role
             and not any(ch.overwrites_for(role).pair()[0].value for ch in guild.channels))
@@ -47,15 +47,15 @@ def own_guild(guild):
 
 class GameButton(discord.ui.DynamicItem[discord.ui.Button],
                  template=r"beatlab:game:(?P<key>[a-z0-9]+):(?P<rid>[0-9]+)"):
-    def __init__(self, key, rid):
+    def __init__(self, key, rid, label=None):
         self.key, self.rid = key, rid
         super().__init__(discord.ui.Button(
-            label=GAMES[key][0], style=discord.ButtonStyle.secondary,
+            label=label or GAMES[key][0], style=discord.ButtonStyle.secondary,
             custom_id=f"beatlab:game:{key}:{rid}"))
 
     @classmethod
     async def from_custom_id(cls, interaction, item, match):
-        return cls(match["key"], int(match["rid"]))
+        return cls(match["key"], int(match["rid"]), item.label)
 
     async def callback(self, interaction):
         await interaction.response.defer(ephemeral=True, thinking=True)
@@ -83,32 +83,88 @@ async def toggle(interaction, key, rid):
     return f"✅ {role.name} 역할을 받았어요."
 
 
-async def publish_panel(ch):
+def panel_buttons(message):
+    return [(b.label, int(b.custom_id.split(":")[-1]))
+            for row in message.components for b in row.children
+            if (getattr(b, "custom_id", "") or "").startswith("beatlab:game:")]
+
+
+async def publish_panel(ch, command="!역할설정", value=""):
     guild = ch.guild
     perms = ch.permissions_for(guild.me)
     if not (perms.read_message_history and perms.embed_links and guild.me.guild_permissions.manage_roles):
         return "봇에 역할 관리, 이 채널의 메시지 기록 보기 및 링크 첨부 권한이 필요합니다."
     old = None
-    async for msg in ch.history(limit=100):
-        if msg.author.id == client.user.id and msg.embeds and msg.embeds[0].title == PANEL:
+    async for msg in ch.history(limit=None):
+        if msg.author.id == client.user.id and msg.embeds and panel_buttons(msg):
             old = msg
             break
-    view = discord.ui.View(timeout=None)
-    skipped = []
-    for key, names in GAMES.items():
-        candidates = [r for r in guild.roles if matches(r, key)]
-        if not candidates:
-            role = await guild.create_role(name=names[0], permissions=discord.Permissions.none(),
-                                           reason="운영자 요청으로 게임 표시용 역할 생성")
+    if old is None and command != "!역할설정":
+        return "먼저 !역할설정 으로 선택판을 만들어주세요."
+    if old:
+        embed = old.embeds[0].copy()
+    else:
+        embed = discord.Embed(title=PANEL, colour=0x00B9CA,
+            description="즐기는 게임을 모두 골라주세요.\n버튼을 다시 누르면 해당 역할만 해제돼요.")
+        embed.set_footer(text="복수 선택 가능 · 선택 결과는 본인에게만 표시됩니다")
+    if command in ("!역할문구", "!역할제목", "!역할하단"):
+        limit = {"!역할제목":120, "!역할문구":1500, "!역할하단":250}[command]
+        if not value or len(value) > limit:
+            return f"{command} 뒤에 1~{limit}자의 문구를 입력해주세요."
+        if command == "!역할제목":
+            embed.title = value
+        elif command == "!역할문구":
+            embed.description = value
+        elif value == "-":
+            embed.remove_footer()
         else:
-            role = candidates[0]
-        if len(candidates) > 1 or not safe_role(guild, role, key):
-            skipped.append(names[0])
+            embed.set_footer(text=value)
+        await old.edit(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        return
+
+    previous = {normalize(label): rid for label, rid in panel_buttons(old)} if old else {}
+    if command == "!역할목록":
+        labels = [s.strip() for s in value.split(",")]
+        if (not 1 <= len(labels) <= 25 or any(not label or len(label)>35 or
+                "\n" in label or "<@" in label for label in labels)
+                or len(set(map(normalize, labels))) != len(labels)):
+            return "게임 이름을 중복 없이 쉼표로 구분해주세요. 최대 25개, 이름당 35자입니다."
+    elif old:
+        labels = [label for label, _ in panel_buttons(old)]
+    else:
+        labels = [names[0] for names in GAMES.values()]
+
+    plan = []
+    skipped = []
+    unique = set()
+    for label in labels:
+        alias = next((k for k,names in GAMES.items() if normalize(label) in
+                      {normalize(n) for n in names}), None)
+        identity = ('alias',alias) if alias else ('name',normalize(label))
+        if identity in unique:
+            return "같은 게임의 이름과 별칭은 하나만 넣어주세요."
+        unique.add(identity)
+        rid = previous.get(normalize(label))
+        role = guild.get_role(rid) if rid else None
+        candidates = [role] if role else [r for r in guild.roles if
+            normalize(r.name)==normalize(label) or (alias and matches(r, alias))]
+        role = candidates[0] if candidates else None
+        if role and (len(candidates)>1 or not safe_role(guild, role, "custom")):
+            skipped.append(label)
             continue
-        view.add_item(GameButton(key, role.id))
-    embed = discord.Embed(title=PANEL, colour=0x00B9CA,
-                          description="즐기는 게임을 모두 골라주세요.\n버튼을 다시 누르면 해당 역할만 해제돼요.")
-    embed.set_footer(text="복수 선택 가능 · 선택 결과는 본인에게만 표시됩니다")
+        plan.append((label,role))
+    if skipped and old:
+        return "변경 보류 (중복 이름, 권한 또는 역할 순서 확인) — " + ", ".join(skipped)
+    view = discord.ui.View(timeout=None)
+    used = set()
+    for label, role in plan:
+        if role is None:
+            role = await guild.create_role(name=label, permissions=discord.Permissions.none(),
+                                           reason="운영자 요청으로 게임 표시용 역할 생성")
+        if role.id in used:
+            return "같은 역할을 가리키는 버튼이 중복되어 선택판을 유지했습니다."
+        used.add(role.id)
+        view.add_item(GameButton("custom", role.id, label))
     if old:
         await old.edit(embed=embed, view=view)
     elif view.children:
@@ -129,10 +185,14 @@ failed = False
 
 @client.event
 async def on_message(message):
-    if (message.author.bot or message.content.strip() != "!역할설정"
+    parts = message.content.strip().split(maxsplit=1)
+    if (message.author.bot or not parts or parts[0] not in
+            {"!역할설정", "!역할제목", "!역할문구", "!역할하단", "!역할목록"}
             or not own_guild(message.guild)
             or not isinstance(message.channel, discord.TextChannel)
             or not message.author.guild_permissions.manage_roles):
+        return
+    if parts[0] == "!역할목록" and not message.author.guild_permissions.manage_guild:
         return
     ch = message.channel
     # Only allow the roles channel, even when a command is pasted elsewhere.
@@ -140,7 +200,7 @@ async def on_message(message):
         return
     try:
         async with panel_lock:
-            warning = await publish_panel(ch)
+            warning = await publish_panel(ch, *parts)
         if warning:
             await ch.send(warning, allowed_mentions=discord.AllowedMentions.none())
     except discord.HTTPException as exc:
