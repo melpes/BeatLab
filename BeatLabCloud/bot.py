@@ -5,7 +5,6 @@ import discord
 intents = discord.Intents.none()
 intents.guilds = True
 intents.message_content = True
-intents.guild_messages = True
 
 # Stable keys are part of persistent Discord button IDs.
 GAMES = {
@@ -89,31 +88,28 @@ def panel_buttons(message):
             if (getattr(b, "custom_id", "") or "").startswith("beatlab:game:")]
 
 
-async def publish_panel(ch, command="!역할설정", value=""):
+async def publish_panel(ch, command="/역할설정", value=""):
     guild = ch.guild
-    perms = ch.permissions_for(guild.me)
-    if not (perms.read_message_history and perms.embed_links and guild.me.guild_permissions.manage_roles):
-        return "봇에 역할 관리, 이 채널의 메시지 기록 보기 및 링크 첨부 권한이 필요합니다."
     old = None
     async for msg in ch.history(limit=None):
         if msg.author.id == client.user.id and msg.embeds and panel_buttons(msg):
             old = msg
             break
-    if old is None and command != "!역할설정":
-        return "먼저 !역할설정 으로 선택판을 만들어주세요."
+    if old is None and command != "/역할설정":
+        return "먼저 /역할설정 으로 선택판을 만들어주세요."
     if old:
         embed = old.embeds[0].copy()
     else:
         embed = discord.Embed(title=PANEL, colour=0x00B9CA,
             description="즐기는 게임을 모두 골라주세요.\n버튼을 다시 누르면 해당 역할만 해제돼요.")
         embed.set_footer(text="복수 선택 가능 · 선택 결과는 본인에게만 표시됩니다")
-    if command in ("!역할문구", "!역할제목", "!역할하단"):
-        limit = {"!역할제목":120, "!역할문구":1500, "!역할하단":250}[command]
+    if command in ("/역할문구", "/역할제목", "/역할하단"):
+        limit = {"/역할제목":120, "/역할문구":1500, "/역할하단":250}[command]
         if not value or len(value) > limit:
             return f"{command} 뒤에 1~{limit}자의 문구를 입력해주세요."
-        if command == "!역할제목":
+        if command == "/역할제목":
             embed.title = value
-        elif command == "!역할문구":
+        elif command == "/역할문구":
             embed.description = value
         elif value == "-":
             embed.remove_footer()
@@ -123,7 +119,7 @@ async def publish_panel(ch, command="!역할설정", value=""):
         return
 
     previous = {normalize(label): rid for label, rid in panel_buttons(old)} if old else {}
-    if command == "!역할목록":
+    if command == "/역할목록":
         labels = [s.strip() for s in value.split(",")]
         if (not 1 <= len(labels) <= 25 or any(not label or len(label)>35 or
                 "\n" in label or "<@" in label for label in labels)
@@ -183,30 +179,114 @@ seen = set()
 source_id = target_id = 0
 failed = False
 
-@client.event
-async def on_message(message):
-    parts = message.content.strip().split(maxsplit=1)
-    if (message.author.bot or not parts or parts[0] not in
-            {"!역할설정", "!역할제목", "!역할문구", "!역할하단", "!역할목록"}
-            or not own_guild(message.guild)
-            or not isinstance(message.channel, discord.TextChannel)
-            or not message.author.guild_permissions.manage_roles):
-        return
-    if parts[0] == "!역할목록" and not message.author.guild_permissions.manage_guild:
-        return
-    ch = message.channel
-    # Only allow the roles channel, even when a command is pasted elsewhere.
-    if "".join(c for c in ch.name if c.isalnum()) != "역할선택":
-        return
-    try:
+tree = discord.app_commands.CommandTree(client)
+synced_guilds = set()
+sync_lock = asyncio.Lock()
+
+
+async def register_commands(guild):
+    async with sync_lock:
+        if guild.id in synced_guilds:
+            return
+        tree.copy_global_to(guild=guild)
+        try:
+            synced = await tree.sync(guild=guild)
+        except discord.HTTPException as exc:
+            print("슬래시 명령 등록 실패", exc.status, exc.code, str(exc)[:500],
+                  "봇 설치 범위 applications.commands 확인")
+            return
+        synced_guilds.add(guild.id)
+        print(f"슬래시 명령 등록 완료 ({len(synced)}개) — {guild.name}")
+
+
+def missing_permissions(ch):
+    perms = ch.permissions_for(ch.guild.me)
+    checks = [(perms.view_channel, "채널 보기"), (perms.send_messages, "메시지 보내기"),
+              (perms.read_message_history, "메시지 기록 보기"), (perms.embed_links, "링크 첨부"),
+              (ch.guild.me.guild_permissions.manage_roles, "서버의 역할 관리")]
+    return [label for allowed, label in checks if not allowed]
+
+
+async def execute(it, command, value="", channel=None):
+    await it.response.defer(ephemeral=True, thinking=True)
+    ch = channel or it.channel
+    permissions = it.user.guild_permissions
+    if not own_guild(it.guild) or not isinstance(ch, discord.TextChannel) or ch.guild.id != it.guild_id:
+        result = "이 서버의 일반 텍스트 채널을 선택해주세요. 포럼이나 스레드에서는 사용할 수 없어요."
+    elif not permissions.manage_roles or (command == "/역할목록" and not permissions.manage_guild):
+        result = "역할 관리 권한이 필요합니다. 목록 변경에는 서버 관리 권한도 필요합니다."
+    elif not ch.permissions_for(it.user).view_channel:
+        result = "본인이 볼 수 있는 채널을 선택해주세요."
+    elif missing := missing_permissions(ch):
+        result = f"{ch.mention}에서 봇에 필요한 권한 — " + ", ".join(missing)
+    else:
         async with panel_lock:
-            warning = await publish_panel(ch, *parts)
-        if warning:
-            await ch.send(warning, allowed_mentions=discord.AllowedMentions.none())
-    except discord.HTTPException as exc:
-        print("역할 설정 오류", exc.status, exc.code)
-        if ch.permissions_for(ch.guild.me).send_messages:
-            await ch.send("역할을 설정하지 못했습니다. 봇 권한과 역할 순서를 확인하세요.")
+            result = await publish_panel(ch, command, value.strip())
+        result = result or f"✅ {ch.mention} 역할 선택판에 반영했어요."
+    await it.edit_original_response(content=result, allowed_mentions=discord.AllowedMentions.none())
+
+
+@tree.error
+async def command_error(it, error):
+    import traceback
+    traceback.print_exception(type(error), error, error.__traceback__)
+    cause = getattr(error, "original", error)
+    msg = "역할 설정 실패. Railway 로그에서 오류를 확인해주세요."
+    if isinstance(cause, discord.HTTPException):
+        msg = f"Discord 오류 {cause.code}. 봇의 채널 권한, 역할 관리 권한과 역할 순서를 확인해주세요."
+    if it.response.is_done():
+        await it.edit_original_response(content=msg)
+    else:
+        await it.response.send_message(msg, ephemeral=True)
+
+
+@tree.command(name="역할설정", description="현재 채널 또는 지정한 채널에 게임 역할 선택판을 만들거나 갱신합니다.")
+@discord.app_commands.default_permissions(manage_roles=True)
+@discord.app_commands.describe(채널="생략하면 현재 채널에 게시합니다. 기존 역할 선택판이 있으면 갱신합니다.")
+async def configure(it: discord.Interaction, 채널: discord.TextChannel = None):
+    await execute(it, "/역할설정", channel=채널)
+
+
+@tree.command(name="역할제목", description="이 채널의 역할 선택판 제목을 바꿉니다.")
+@discord.app_commands.default_permissions(manage_roles=True)
+@discord.app_commands.describe(제목="최대 120자")
+async def title(it: discord.Interaction, 제목: str):
+    await execute(it, "/역할제목", 제목)
+
+
+@tree.command(name="역할문구", description="이 채널의 역할 선택판 본문을 바꿉니다.")
+@discord.app_commands.default_permissions(manage_roles=True)
+@discord.app_commands.describe(본문="최대 1500자. 줄바꿈은 역슬래시와 n을 붙여 입력하세요.")
+async def body(it: discord.Interaction, 본문: str):
+    await execute(it, "/역할문구", 본문.replace(r"\n", "\n"))
+
+
+@tree.command(name="역할하단", description="이 채널의 역할 선택판 하단 안내를 수정하거나 지웁니다.")
+@discord.app_commands.default_permissions(manage_roles=True)
+@discord.app_commands.describe(안내="최대 250자. 지우려면 - 입력")
+async def footer(it: discord.Interaction, 안내: str):
+    await execute(it, "/역할하단", 안내)
+
+
+@tree.command(name="역할목록", description="전체 게임 버튼을 입력 순서대로 교체합니다. 제외한 서버 역할은 유지합니다.")
+@discord.app_commands.default_permissions(manage_roles=True, manage_guild=True)
+@discord.app_commands.describe(게임="쉼표로 전체 목록 입력 (최대 25개). 예시 SDVX, maimai, EZ2ON")
+async def games(it: discord.Interaction, 게임: str):
+    await execute(it, "/역할목록", 게임)
+
+
+@games.autocomplete("게임")
+async def suggest(it: discord.Interaction, current: str):
+    parts = [s.strip() for s in current.split(",")]
+    names = [v[0] for v in GAMES.values()] + ["SDVX", "EZ2ON", "Arcaea", "프로세카", "유비트", "태고의 달인"]
+    results = []
+    for name in names:
+        if normalize(parts[-1]) not in normalize(name) or name in parts[:-1]:
+            continue
+        value = ", ".join(parts[:-1]+[name])
+        if len(value) <= 100:
+            results.append(discord.app_commands.Choice(name=value, value=value))
+    return results
 
 
 def settings():
@@ -257,6 +337,7 @@ async def on_ready():
         failed = True
         await client.close()
         return
+    await register_commands(src.guild)
     print(f"연결 완료 — {src.guild.name} / #{src.name} → #{dst.name} | 새 게시글 대기 중 (종료 Ctrl+C)")
 
 @client.event
